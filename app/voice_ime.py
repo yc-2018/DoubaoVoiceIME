@@ -26,6 +26,11 @@ import api_ifly
 import api_qwen
 import api_wetype
 
+try:
+    import media_mute
+except Exception:  # comtypes 缺失时录音静音功能整体关闭
+    media_mute = None
+
 
 def app_dir():
     if getattr(sys, "frozen", False):
@@ -38,10 +43,11 @@ LOG_DIR = os.path.join(APP_DIR, "logs")
 CONFIG_PATH = os.path.join(APP_DIR, "config.json")
 HOTWORDS_PATH = os.path.join(APP_DIR, "hotwords.txt")
 HOTWORDS_HEADER = ("# 热词替换：每行一条，格式：原文 -> 替换为\n"
-                   "# 以 # 开头的行会被忽略，修改后下次识别自动生效\n")
+                   "# 以 # 开头的行会被忽略；替换为里可用 \\s 表示空格、\\t 表示制表符、\n"
+                   "# \\n 表示换行、\\0 表示删除（替换为空）；修改后下次识别自动生效\n")
 ICON_NAME = "icon.ico"
 FLOAT_ICON_NAME = "float.ico"
-APP_RELEASE = "2.2.6"
+APP_RELEASE = "2.3.0"
 PROJECT_URL = "https://github.com/yc-2018/DoubaoVoiceIME"
 DEFAULT_HOTKEY = "RALT"
 RUN_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
@@ -76,6 +82,14 @@ def ensure_hotwords_file():
         log("create hotwords failed")
 
 
+_HOTWORD_ESCAPES = {"s": " ", "t": "\t", "n": "\n", "0": "", "\\": "\\"}
+_HOTWORD_GAP = r"[^\w]*"
+
+
+def decode_hotword_dst(text):
+    return re.sub(r"\\(.)", lambda m: _HOTWORD_ESCAPES.get(m.group(1), m.group(0)), text)
+
+
 def load_hotwords():
     try:
         with open(HOTWORDS_PATH, "r", encoding="utf-8-sig") as f:
@@ -94,7 +108,7 @@ def load_hotwords():
         src, dst = src.strip(), dst.strip()
         if not src or not dst:
             continue
-        rules[src] = dst
+        rules[src] = decode_hotword_dst(dst)
     return sorted(rules.items(), key=lambda pair: len(pair[0]), reverse=True)
 
 
@@ -102,9 +116,19 @@ def apply_hotwords(text, rules=None):
     rules = load_hotwords() if rules is None else rules
     if not text or not rules:
         return text
-    mapping = dict(rules)
-    pattern = re.compile("|".join(re.escape(src) for src, _ in rules))
-    return pattern.sub(lambda m: mapping[m.group(0)], text)
+    # 字符之间允许夹杂标点或空白：识别服务可能自作主张加顿号、空格，
+    # 规则原文不带标点时也能命中（替换区间连同夹杂标点一起吞掉）
+    branches = [_HOTWORD_GAP.join(re.escape(ch) for ch in src) for src, _ in rules]
+    pattern = re.compile("|".join(f"({b})" for b in branches))
+    dests = [dst for _, dst in rules]
+
+    def repl(m):
+        for i, dst in enumerate(dests):
+            if m.group(i + 1) is not None:
+                return dst
+        return m.group(0)
+
+    return pattern.sub(repl, text)
 
 
 def add_hotword(src, dst):
@@ -141,6 +165,7 @@ def open_hotwords_file():
 
 PUNCT_MODES = ("keep_all", "remove_period", "remove_trailing", "space_replace")
 PARAGRAPH_MODES = ("none", "blank", "single")
+SHORT_PUNCT_VALUES = (0, 6, 8, 12, 20)
 VOICE_MODES = ("hold", "hands_free")
 ASR_ENGINES = ("doubao", "doubao_api", "qwen", "wetype", "baidu", "ifly")
 ENGINE_ITEMS = (("doubao", "豆包输入法（本地 DLL）"),
@@ -175,11 +200,19 @@ def normalize_paragraphs(text, mode):
     return ("\n\n" if mode == "blank" else "\n").join(parts)
 
 
-def format_text(text, punctuation="keep_all", paragraph="none"):
+def format_text(text, punctuation="keep_all", paragraph="none", short_no_punct=0):
     text = (text or "").strip()
     if not text:
         return ""
     text = normalize_paragraphs(text, paragraph)
+    if short_no_punct:
+        lines = []
+        for line in text.split("\n"):
+            stripped = line.rstrip()
+            if stripped and len(stripped) <= short_no_punct:
+                line = _TRAIL_PUNCT_RE.sub(r"\1", stripped)
+            lines.append(line)
+        text = "\n".join(lines)
     if punctuation == "remove_period":
         text = "\n".join(_TRAIL_PERIOD_RE.sub(r"\1", line.rstrip())
                          for line in text.split("\n"))
@@ -854,19 +887,48 @@ class Mic:
         self.lock = threading.Lock()
         self.pre = bytearray()
         self.level = 0.0
+        self._last_cb = 0.0
+        self._opened_at = 0.0
 
     def preload(self):
         import sounddevice
 
+    def _alive(self):
+        st = self.stream
+        if st is None:
+            return False
+        try:
+            if not st.active:
+                return False
+        except Exception:
+            return False
+        return time.monotonic() - max(self._last_cb, self._opened_at) < 2.5
+
     def open(self):
         import sounddevice as sd
         if self.stream is not None:
-            return
+            if self._alive():
+                return
+            # 休眠唤醒或设备变化后，常开的流可能已失效但对象还在
+            log("mic stream stale, reopening")
+            self.close()
+        try:
+            self._open_stream(sd, self.device)
+        except Exception:
+            if self.device is None:
+                raise
+            log("mic open error " + traceback.format_exc().replace("\n", " | "))
+            # 配置的设备找不到时回退系统默认，PortAudio 也重建一次以应对休眠唤醒
+            _reset_portaudio(sd)
+            self._open_stream(sd, None)
+
+    def _open_stream(self, sd, device):
         stream = sd.RawInputStream(samplerate=16000, channels=1, dtype="int16",
-                                   device=self.device, blocksize=0,
-                                   callback=self._cb)
+                                   device=device, blocksize=0, callback=self._cb)
         with self.lock:
             del self.pre[:]
+        self._opened_at = time.monotonic()
+        self._last_cb = 0.0
         self.stream = stream
         try:
             stream.start()
@@ -877,9 +939,10 @@ class Mic:
             except Exception:
                 pass
             raise
-        log(f"mic opened: {sd.query_devices(self.device)['name'] if self.device is not None else 'default'}")
+        log(f"mic opened: {sd.query_devices(device)['name'] if device is not None else 'default'}")
 
     def _cb(self, indata, frames, t, status):
+        self._last_cb = time.monotonic()
         try:
             b = bytes(indata)
         except Exception:
@@ -911,6 +974,8 @@ class Mic:
         stream = self.stream
         self.stream = None
         self.level = 0.0
+        self._last_cb = 0.0
+        self._opened_at = 0.0
         if stream is not None:
             try:
                 stream.stop()
@@ -920,6 +985,17 @@ class Mic:
             log("mic closed")
         with self.lock:
             del self.pre[:]
+
+
+def _reset_portaudio(sd):
+    try:
+        sd._terminate()
+    except Exception:
+        pass
+    try:
+        sd._initialize()
+    except Exception:
+        log("portaudio reinit failed " + traceback.format_exc().replace("\n", " | "))
 
 
 class MicFanout:
@@ -3201,7 +3277,7 @@ COLOR_BTNFACE = 15
 COLOR_BTNFACE_BRUSH = COLOR_BTNFACE + 1
 
 SETTINGS_WIDTH = 880
-SETTINGS_HEIGHT = 510 if SMART_AVAILABLE else 474
+SETTINGS_HEIGHT = 570 if SMART_AVAILABLE else 534
 WM_DPICHANGED = 0x02E0
 MONITOR_DEFAULTTONEAREST = 2
 SWP_NOZORDER = 0x0004
@@ -3289,6 +3365,10 @@ class Settings:
     ID_FLOAT = 2129
     ID_UPDATE = 2130
     ID_FEEDBACK = 2131
+    ID_OVERLAY = 2132
+    ID_DONE_TIP = 2133
+    ID_SHORT_PUNCT = 2134
+    ID_MEDIA_MUTE = 2135
     ID_HOTWORD_SECTION = 2218
     ID_HOTWORD_LINE = 2219
     ID_HOTWORD_SRC = 2220
@@ -3297,6 +3377,10 @@ class Settings:
     ID_HOTWORD_OPEN = 2223
     ID_HOTWORD_HINT = 2224
     ID_HOTWORD_ARROW = 2225
+    ID_HOTWORD_ESC_HINT = 2226
+    ID_TIPS_SECTION = 2227
+    ID_TIPS_LINE = 2228
+    ID_TIPS_HINT = 2229
 
     PUNCT_ITEMS = [("keep_all", "保留所有标点"),
                    ("remove_period", "句末不加句号"),
@@ -3306,6 +3390,11 @@ class Settings:
     PARA_ITEMS = [("none", "不自动分段"),
                   ("blank", "分段后空行"),
                   ("single", "分段不空行")]
+    SHORT_PUNCT_ITEMS = [(0, "不启用"),
+                         (6, "整句 ≤6 字"),
+                         (8, "整句 ≤8 字"),
+                         (12, "整句 ≤12 字"),
+                         (20, "整句 ≤20 字")]
     MIN_HOLD_ITEMS = [(0, "不限制"),
                       (150, "0.15 秒"),
                       (250, "0.25 秒"),
@@ -3627,6 +3716,18 @@ class Settings:
                  LX, 352, 120, 26, self.ID_HOTWORD_OPEN)
         self._mk("STATIC", "", 0, LX + 128, 356, LW - 128, 18,
                  self.ID_HOTWORD_HINT, small=True)
+        self._mk("STATIC", "替换为支持 \\s 空格、\\t 制表符、\\n 换行、\\0 删除；原文匹配时忽略夹杂的标点", 0,
+                 LX, 382, LW, 18, self.ID_HOTWORD_ESC_HINT, small=True)
+
+        self._section("其他选项", 408, self.ID_TIPS_SECTION, self.ID_TIPS_LINE, LX, LW)
+        self._mk("BUTTON", "显示识别浮窗", BS_AUTOCHECKBOX | WS_TABSTOP,
+                 LX, 436, 190, 22, self.ID_OVERLAY)
+        self._mk("BUTTON", "显示输入完成提示", BS_AUTOCHECKBOX | WS_TABSTOP,
+                 LX + 196, 436, 204, 22, self.ID_DONE_TIP)
+        self._mk("BUTTON", "录音时静音其他程序的声音", BS_AUTOCHECKBOX | WS_TABSTOP,
+                 LX, 462, 240, 22, self.ID_MEDIA_MUTE)
+        self._mk("STATIC", "关闭浮窗后仅在出错时提示；静音在录音结束后自动恢复", 0,
+                 LX, 488, LW, 18, self.ID_TIPS_HINT, small=True)
 
         self._section("麦克风", 12, 2203, 2213, RX, RW)
         self._mk("STATIC", "输入设备", 0, RX, 46, 64, 20, 2204)
@@ -3643,7 +3744,8 @@ class Settings:
         self._section("文字格式", 148, 2205, 2215, RX, RW)
         rows = (("标点展示", self.ID_PUNCT, 2206),
                 ("数字、英文", self.ID_SPACE, 2207),
-                ("分段方式", self.ID_PARAGRAPH, 2208))
+                ("分段方式", self.ID_PARAGRAPH, 2208),
+                ("短句去标点", self.ID_SHORT_PUNCT, 2231))
         for i, (label, cid, _) in enumerate(rows):
             ry = 182 + i * 36
             self._mk("STATIC", label, 0, RX, ry + 4, 82, 20, 2209 + i)
@@ -3651,24 +3753,24 @@ class Settings:
                          | WS_VSCROLL, RX + 90, ry, RW - 104, 200, cid)
             user32.SendMessageW(c, CB_SETDROPPEDWIDTH, self._s(280), 0)
         self._mk("STATIC", "格式在下次识别时生效；数字/英文空格由识别服务处理", 0,
-                 RX, 286, RW, 18, self.ID_FORMAT_HINT, small=True)
+                 RX, 322, RW, 18, self.ID_FORMAT_HINT, small=True)
 
         if SMART_AVAILABLE:
-            self._section("智能文字整理", 316, 2216, 2217, RX, RW)
+            self._section("智能文字整理", 352, 2216, 2217, RX, RW)
             self._mk("BUTTON", "语音输入后自动排版、纠错、润色", BS_AUTOCHECKBOX | WS_TABSTOP,
-                     RX, 346, RW, 22, self.ID_SMART)
-            self._mk("STATIC", "", 0, RX, 376, 220, 20, self.ID_SMART_HOTKEY_LABEL)
+                     RX, 382, RW, 22, self.ID_SMART)
+            self._mk("STATIC", "", 0, RX, 412, 220, 20, self.ID_SMART_HOTKEY_LABEL)
             self._mk("BUTTON", "设置…", WS_TABSTOP,
-                     RX + RW - 172, 372, 80, 26, self.ID_SMART_HOTKEY)
+                     RX + RW - 172, 408, 80, 26, self.ID_SMART_HOTKEY)
             self._mk("BUTTON", "清除", WS_TABSTOP,
-                     RX + RW - 86, 372, 78, 26, self.ID_SMART_HOTKEY_CLEAR)
+                     RX + RW - 86, 408, 78, 26, self.ID_SMART_HOTKEY_CLEAR)
             self._mk("STATIC", "选中文字后按整理快捷键，至少 5 字；结果替换选区，Ctrl+Z 恢复", 0,
-                     RX, 404, RW, 18, self.ID_SMART_HINT, small=True)
+                     RX, 440, RW, 18, self.ID_SMART_HINT, small=True)
             self._mk("STATIC", "文字会发送至豆包服务处理", 0,
-                     RX, 422, RW, 18, self.ID_SMART_HINT2, small=True)
-            bottom = 478
+                     RX, 458, RW, 18, self.ID_SMART_HINT2, small=True)
+            bottom = 538
         else:
-            bottom = 426
+            bottom = 486
         self._mk("BUTTON", "显示悬浮按钮（单击说话，可拖动，右键隐藏）",
                  BS_AUTOCHECKBOX | WS_TABSTOP, LX, bottom - 32, 440, 22, self.ID_FLOAT)
         self._mk("BUTTON", "开机自启", BS_AUTOCHECKBOX | WS_TABSTOP,
@@ -3683,7 +3785,8 @@ class Settings:
                            (self.ID_MIN_HOLD, self.MIN_HOLD_ITEMS),
                            (self.ID_PUNCT, self.PUNCT_ITEMS),
                            (self.ID_SPACE, self.SPACE_ITEMS),
-                           (self.ID_PARAGRAPH, self.PARA_ITEMS)):
+                           (self.ID_PARAGRAPH, self.PARA_ITEMS),
+                           (self.ID_SHORT_PUNCT, self.SHORT_PUNCT_ITEMS)):
             for item in items:
                 self._combo_add(cid, item[1])
         self.mic_items = list_input_devices()
@@ -3709,11 +3812,21 @@ class Settings:
                                 bool(app.smart_hotkey))
         self._check(self.ID_AUTOSTART, autostart_enabled())
         self._check(self.ID_FLOAT, app.float_visible)
+        self._check(self.ID_OVERLAY, app.show_overlay)
+        self._check(self.ID_DONE_TIP, app.show_done_tip)
+        user32.EnableWindow(self._hwnds[self.ID_MEDIA_MUTE],
+                            media_mute is not None)
+        if media_mute is not None:
+            self._check(self.ID_MEDIA_MUTE, app.media_mute)
         mh = app.min_hold_ms if app.min_hold_ms in MIN_HOLD_MS else MIN_HOLD_DEFAULT
         self._combo_select(self.ID_MIN_HOLD, MIN_HOLD_MS.index(mh))
         self._combo_select(self.ID_PUNCT, PUNCT_MODES.index(app.punctuation))
         self._combo_select(self.ID_SPACE, 0 if app.zh_space else 1)
         self._combo_select(self.ID_PARAGRAPH, PARAGRAPH_MODES.index(app.paragraph_mode))
+        short_vals = [v for v, _ in self.SHORT_PUNCT_ITEMS]
+        self._combo_select(self.ID_SHORT_PUNCT,
+                           short_vals.index(app.short_punct)
+                           if app.short_punct in short_vals else 0)
         engine_index = 0
         for i, (key, _) in enumerate(ENGINE_ITEMS):
             if key == app.engine_kind:
@@ -3775,6 +3888,12 @@ class Settings:
                 self.refresh()
         elif cid == self.ID_FLOAT and code == BN_CLICKED:
             app.set_float_visible(self._checked(self.ID_FLOAT))
+        elif cid == self.ID_OVERLAY and code == BN_CLICKED:
+            app.set_show_overlay(self._checked(self.ID_OVERLAY))
+        elif cid == self.ID_DONE_TIP and code == BN_CLICKED:
+            app.set_show_done_tip(self._checked(self.ID_DONE_TIP))
+        elif cid == self.ID_MEDIA_MUTE and code == BN_CLICKED:
+            app.set_media_mute(self._checked(self.ID_MEDIA_MUTE))
         elif cid == self.ID_UPDATE and code == BN_CLICKED:
             self._open_project("releases/latest")
         elif cid == self.ID_FEEDBACK and code == BN_CLICKED:
@@ -3821,6 +3940,10 @@ class Settings:
             idx = self._combo_index(self.ID_PARAGRAPH)
             if 0 <= idx < len(PARAGRAPH_MODES):
                 app.set_paragraph_mode(PARAGRAPH_MODES[idx])
+        elif cid == self.ID_SHORT_PUNCT and code == CBN_SELCHANGE:
+            idx = self._combo_index(self.ID_SHORT_PUNCT)
+            if 0 <= idx < len(self.SHORT_PUNCT_ITEMS):
+                app.set_short_punct(self.SHORT_PUNCT_ITEMS[idx][0])
 
     def _wndproc(self, hwnd, msg, wp, lp):
         try:
@@ -4632,6 +4755,11 @@ class App:
                             if cfg.get("punctuation_mode") in PUNCT_MODES else "keep_all")
         self.paragraph_mode = (cfg.get("paragraph_mode")
                                if cfg.get("paragraph_mode") in PARAGRAPH_MODES else "none")
+        sp = cfg.get("short_punct_chars")
+        self.short_punct = sp if sp in SHORT_PUNCT_VALUES else 0
+        self.show_overlay = cfg.get("show_overlay") is not False
+        self.show_done_tip = cfg.get("done_tip") is not False
+        self.media_mute = media_mute is not None and cfg.get("media_mute") is True
         self.zh_space = cfg.get("zh_space") is not False
         sel = cfg.get("mic_device")
         self.mic_sel = sel if isinstance(sel, dict) and sel.get("name") else None
@@ -4762,6 +4890,41 @@ class App:
         self.paragraph_mode = mode
         self._save_option(paragraph_mode=mode)
         log(f"paragraph={mode}")
+
+    def set_short_punct(self, chars):
+        if chars not in SHORT_PUNCT_VALUES:
+            return
+        self.short_punct = chars
+        self._save_option(short_punct_chars=chars)
+        log(f"short punct={chars}")
+
+    def set_show_overlay(self, on):
+        self.show_overlay = bool(on)
+        self._save_option(show_overlay=self.show_overlay)
+        log(f"show overlay={self.show_overlay}")
+        if not self.show_overlay:
+            with self.ui.lock:
+                if self.ui.kind in ("rec", "wait"):
+                    self.ui.kind = "none"
+                    self.ui.msg = ""
+                    self.ui.live = ""
+                    self.ui.gen += 1
+        if self.settings is not None:
+            self.settings.refresh()
+
+    def set_show_done_tip(self, on):
+        self.show_done_tip = bool(on)
+        self._save_option(done_tip=self.show_done_tip)
+        log(f"done tip={self.show_done_tip}")
+        if self.settings is not None:
+            self.settings.refresh()
+
+    def set_media_mute(self, on):
+        self.media_mute = media_mute is not None and bool(on)
+        self._save_option(media_mute=self.media_mute)
+        log(f"media mute={self.media_mute}")
+        if self.settings is not None:
+            self.settings.refresh()
 
     def set_zh_space(self, enabled):
         self.zh_space = bool(enabled)
@@ -5136,6 +5299,8 @@ class App:
         os._exit(0)
 
     def set_ui(self, kind, msg="", auto_hide=None, live=None, toast=False):
+        if not self.show_overlay and kind in ("rec", "wait"):
+            kind, msg, live = "none", "", ""
         gen = self.ui.set(kind, msg, live, toast)
         if auto_hide:
             def later():
@@ -5181,6 +5346,7 @@ class App:
     def _run_session(self, sess):
         self.accept_live = True
         press_mic = self.mic_mode == "press" and not self.args.wav
+        muter = media_mute.MediaMuter(log) if (self.media_mute and media_mute) else None
         try:
             if sess.cancelled:
                 return
@@ -5204,6 +5370,10 @@ class App:
             if sess.cancelled:
                 return
             sess.start()
+            if muter is not None:
+                muted = muter.mute_playing()
+                if muted:
+                    log(f"media muted sessions={muted}")
             if self.args.wav:
                 threading.Thread(target=wav_pusher, args=(sess, self.args.wav), daemon=True).start()
             sess.release_evt.wait(120)
@@ -5225,7 +5395,7 @@ class App:
                 return
             sess.injecting = True
             text = apply_hotwords(format_text(sess.text, self.punctuation,
-                                              self.paragraph_mode))
+                                              self.paragraph_mode, self.short_punct))
             if text:
                 if self.args.no_inject:
                     log(f"no-inject, text={text!r}")
@@ -5240,6 +5410,11 @@ class App:
             self.set_ui("done", "识别出错，详见日志", auto_hide=3000)
         finally:
             self.accept_live = False
+            if muter is not None:
+                try:
+                    muter.restore()
+                except Exception:
+                    log("media restore error " + traceback.format_exc().replace("\n", " | "))
             try:
                 sess.close()
             except Exception:
@@ -5354,7 +5529,10 @@ class App:
         if weak_ok:
             log(f"inject weak-ok class={_class_name(snap['focus'])}")
         if (res == "ok" or weak_ok or took_over) and sent_ok:
-            self.set_ui("done", f"✓ 已输入 {len(text)} 字", auto_hide=1500)
+            if self.show_done_tip:
+                self.set_ui("done", f"✓ 已输入 {len(text)} 字", auto_hide=1500)
+            else:
+                self.set_ui("none")
             if took_over:
                 log("smart skip: user took over after inject")
             else:
