@@ -6,7 +6,7 @@ DEFAULT_THEME = "obsidian"
 DEFAULT_OVERLAY_POS = "bottom"
 DEFAULT_OVERLAY_STYLE = "island"
 DEFAULT_OVERLAY_OPACITY = 94
-DEFAULT_OVERLAY_MINIMAL = True
+DEFAULT_OVERLAY_MINIMAL = False  # 精简灵动岛为可选项，默认保持旧版完整提示
 
 OVERLAY_POSITIONS = ("bottom", "top")
 OVERLAY_STYLES = ("island", "card")

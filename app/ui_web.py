@@ -572,6 +572,7 @@ class WebSettings:
                 f"--user-data-dir={PROFILE_DIR}",
                 "--window-size=980,690",
                 "--disable-extensions",
+                "--disable-gpu",
                 "--no-first-run",
                 "--no-default-browser-check",
             ]
@@ -1180,7 +1181,7 @@ _HTML_TEMPLATE = r"""<!DOCTYPE html>
     transition: all .16s ease;
     white-space: nowrap;
   }
-  .btn:hover { background: var(--card-hover); border-color: var(--accent); }
+  .btn:not(.btn-primary):not(.btn-danger):hover { background: var(--card-hover); border-color: var(--accent); }
   .btn:disabled { opacity: .45; cursor: not-allowed; }
   .btn-primary {
     background: linear-gradient(135deg, var(--accent), var(--accent2));
@@ -1195,7 +1196,7 @@ _HTML_TEMPLATE = r"""<!DOCTYPE html>
     border-color: rgba(251, 113, 133, 0.35);
     color: var(--danger);
   }
-  .btn-danger:hover { background: rgba(251, 113, 133, 0.24); }
+  .btn-danger:hover { background: rgba(251, 113, 133, 0.24); border-color: rgba(251, 113, 133, 0.5); }
   .btn-sm { padding: 5px 11px; font-size: 12px; border-radius: 7px; }
 
   /* Hotkey KBD & Capture Banner */
@@ -1965,7 +1966,13 @@ function esc(s) {
   return String(s || "").replace(/[&<>"]/g, c => ({ "&":"&amp;", "<":"&lt;", ">":"&gt;", '"':"&quot;" }[c]));
 }
 function escAttr(s) {
-  return String(s || "").replace(/\\/g, "\\\\").replace(/'/g, "\\'");
+  return String(s || "")
+    .replace(/\\/g, "\\\\")
+    .replace(/'/g, "\\'")
+    .replace(/&/g, "&amp;")
+    .replace(/"/g, "&quot;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;");
 }
 
 async function setOpt(key, value) {
