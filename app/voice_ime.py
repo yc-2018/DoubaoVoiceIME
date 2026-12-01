@@ -47,7 +47,7 @@ HOTWORDS_HEADER = ("# 热词替换：每行一条，格式：原文 -> 替换为
                    "# \\n 表示换行、\\0 表示删除（替换为空）；修改后下次识别自动生效\n")
 ICON_NAME = "icon.ico"
 FLOAT_ICON_NAME = "float.ico"
-APP_RELEASE = "2.3.0"
+APP_RELEASE = "2.3.1"
 PROJECT_URL = "https://github.com/yc-2018/DoubaoVoiceIME"
 DEFAULT_HOTKEY = "RALT"
 RUN_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
@@ -1315,6 +1315,8 @@ CONTROL_TEXT_CAP = 65536
 WEAK_MAX_CHARS = 4000
 WEAK_CLASS_HINTS = ("chrome", "mozilla", "firefox", "electron", "webview",
                     "scintilla", "qt5")
+# Excel/WPS 的单元格编辑框读不回内容，按键实际可靠送达，按弱校验放行
+WEAK_PROCESS_HINTS = ("excel.exe", "et.exe", "wps.exe")
 
 user32.GetAsyncKeyState.restype = ctypes.c_short
 user32.GetAsyncKeyState.argtypes = [ctypes.c_int]
@@ -1384,8 +1386,15 @@ def _class_name(hwnd):
 
 
 def _weak_allowed(hwnd):
+    if not hwnd:
+        return False
     cls = _class_name(hwnd).lower()
-    return any(hint in cls for hint in WEAK_CLASS_HINTS)
+    if any(hint in cls for hint in WEAK_CLASS_HINTS):
+        return True
+    pid = wintypes.DWORD()
+    user32.GetWindowThreadProcessId(ctypes.c_void_p(hwnd), ctypes.byref(pid))
+    img = process_image_name(pid.value).lower() if pid.value else ""
+    return any(hint in img for hint in WEAK_PROCESS_HINTS)
 
 
 def _window_title(hwnd):
@@ -5543,7 +5552,12 @@ class App:
             self.set_ui("fail", "未能输入，文字已复制到剪贴板", auto_hide=3200)
         else:
             _set_clipboard(text)
-            self.set_ui("done", f"已输入，无法确认（已存剪贴板）", auto_hide=2600)
+            log(f"inject unknown cls={_class_name(snap['focus'])} -> clipboard "
+                f"tip={'shown' if self.show_done_tip else 'hidden'}")
+            if self.show_done_tip:
+                self.set_ui("done", f"已输入，无法确认（已存剪贴板）", auto_hide=2600)
+            else:
+                self.set_ui("none")
 
     def start_smart(self, original, fg=None, focus=None):
         if not SMART_AVAILABLE or not self.smart_text or self.args.once:
