@@ -1158,33 +1158,179 @@ def type_text(text, char_delay=0.0):
 user32.OpenClipboard.argtypes = [ctypes.c_void_p]
 user32.OpenClipboard.restype = wintypes.BOOL
 user32.CloseClipboard.restype = wintypes.BOOL
+user32.EmptyClipboard.restype = wintypes.BOOL
 user32.IsClipboardFormatAvailable.argtypes = [wintypes.UINT]
 user32.IsClipboardFormatAvailable.restype = wintypes.BOOL
 user32.GetClipboardData.argtypes = [wintypes.UINT]
 user32.GetClipboardData.restype = ctypes.c_void_p
+user32.SetClipboardData.argtypes = [wintypes.UINT, ctypes.c_void_p]
+user32.SetClipboardData.restype = ctypes.c_void_p
 user32.EnumClipboardFormats.argtypes = [wintypes.UINT]
 user32.EnumClipboardFormats.restype = wintypes.UINT
+user32.GetClipboardFormatNameW.argtypes = [wintypes.UINT, wintypes.LPWSTR, ctypes.c_int]
+user32.GetClipboardFormatNameW.restype = ctypes.c_int
+user32.GetClipboardSequenceNumber.argtypes = []
+user32.GetClipboardSequenceNumber.restype = wintypes.DWORD
+kernel32.GlobalAlloc.argtypes = [wintypes.UINT, ctypes.c_size_t]
 kernel32.GlobalAlloc.restype = ctypes.c_void_p
 kernel32.GlobalLock.restype = ctypes.c_void_p
 kernel32.GlobalLock.argtypes = [ctypes.c_void_p]
 kernel32.GlobalUnlock.argtypes = [ctypes.c_void_p]
+kernel32.GlobalUnlock.restype = wintypes.BOOL
+kernel32.GlobalSize.argtypes = [ctypes.c_void_p]
+kernel32.GlobalSize.restype = ctypes.c_size_t
+kernel32.GlobalFlags.argtypes = [ctypes.c_void_p]
+kernel32.GlobalFlags.restype = wintypes.UINT
+kernel32.GlobalFree.argtypes = [ctypes.c_void_p]
+kernel32.GlobalFree.restype = ctypes.c_void_p
+
+_CF_TEXT = 1
+_CF_BITMAP = 2
+_CF_METAFILEPICT = 3
+_CF_OEMTEXT = 7
+_CF_DIB = 8
+_CF_PALETTE = 9
+_CF_UNICODETEXT = 13
+_CF_ENHMETAFILE = 14
+_CF_LOCALE = 16
+_CF_DIBV5 = 17
+_GMEM_INVALID_HANDLE = 0x8000
+_CLIP_SNAPSHOT_MAX_BYTES = 64 * 1024 * 1024
+# 非 HGLOBAL（GDI 句柄 / 所有者自绘）格式，不能直接按内存块复制
+_CLIP_SKIP_STD_FORMATS = {
+    _CF_BITMAP, _CF_METAFILEPICT, _CF_PALETTE, _CF_ENHMETAFILE,
+    0x0080, 0x0081, 0x0082, 0x0083, 0x008E,
+}
+# 绑定源进程 COM/OLE 生命周期或剪贴板历史控制的注册格式，跳过以避免跨进程异常
+_CLIP_SKIP_REG_NAMES = {
+    "DataObject", "Ole Private Data", "ObjectLink", "OwnerLink",
+    "Embed Source", "Embedded Object", "Link Source",
+    "Link Source Descriptor", "Object Descriptor", "Native",
+    "FileContents", "FileGroupDescriptor", "FileGroupDescriptorW",
+    "ExcludeClipboardContentFromMonitorProcessing",
+    "CanIncludeInClipboardHistory", "CanUploadClipboardDataToCloud",
+}
+
+
+def _open_clipboard(attempts=10, delay=0.02):
+    for _ in range(attempts):
+        if user32.OpenClipboard(None):
+            return True
+        time.sleep(delay)
+    return False
+
+
+def _clipboard_format_name(fmt):
+    if fmt < 0xC000:
+        return ""
+    buf = ctypes.create_unicode_buffer(256)
+    n = user32.GetClipboardFormatNameW(fmt, buf, 256)
+    return buf.value[:n] if n > 0 else ""
 
 
 def _set_clipboard(text):
-    for _ in range(10):
-        if user32.OpenClipboard(None):
-            break
-        time.sleep(0.02)
-    else:
+    if not _open_clipboard():
         return False
     try:
         user32.EmptyClipboard()
         data = text.encode("utf-16-le") + b"\0\0"
         h = kernel32.GlobalAlloc(0x0042, len(data))
-        p = kernel32.GlobalLock(h)
+        if not h:
+            return False
+        p = kernel32.GlobalLock(ctypes.c_void_p(h))
+        if not p:
+            kernel32.GlobalFree(ctypes.c_void_p(h))
+            return False
         ctypes.memmove(p, data, len(data))
-        kernel32.GlobalUnlock(h)
-        user32.SetClipboardData(13, ctypes.c_void_p(h))
+        kernel32.GlobalUnlock(ctypes.c_void_p(h))
+        if not user32.SetClipboardData(_CF_UNICODETEXT, ctypes.c_void_p(h)):
+            kernel32.GlobalFree(ctypes.c_void_p(h))
+            return False
+    finally:
+        user32.CloseClipboard()
+    return True
+
+
+def _clipboard_snapshot(max_bytes=_CLIP_SNAPSHOT_MAX_BYTES):
+    """快照剪贴板所有可安全复制的 HGLOBAL 格式（含文字、截图 DIB/PNG、文件 HDROP 等）。
+    返回 (True, [(fmt, bytes), ...])；打不开剪贴板、超限或非空但无可备份格式时返回 (False, None)。"""
+    if not _open_clipboard():
+        return False, None
+    try:
+        formats = []
+        fmt = user32.EnumClipboardFormats(0)
+        while fmt:
+            formats.append(fmt)
+            fmt = user32.EnumClipboardFormats(fmt)
+        if not formats:
+            return True, []
+        # 优先读取 CF_UNICODETEXT，成功时可跳过由其自动合成的 CF_TEXT/CF_OEMTEXT/CF_LOCALE
+        ordered = ([_CF_UNICODETEXT] + [f for f in formats if f != _CF_UNICODETEXT]
+                   if _CF_UNICODETEXT in formats else formats)
+        items = []
+        total = 0
+        saved_unicode = False
+        saved_dib = False
+        for fmt in ordered:
+            if fmt in _CLIP_SKIP_STD_FORMATS or 0x0200 <= fmt <= 0x03FF:
+                continue
+            if saved_unicode and fmt in (_CF_TEXT, _CF_OEMTEXT, _CF_LOCALE):
+                continue
+            if saved_dib and fmt in (_CF_DIB, _CF_DIBV5):
+                # CF_DIB 与 CF_DIBV5 会由系统互相合成（并同时合成 CF_BITMAP），只留首个避免内存翻倍
+                continue
+            if fmt >= 0xC000 and _clipboard_format_name(fmt) in _CLIP_SKIP_REG_NAMES:
+                continue
+            handle = user32.GetClipboardData(fmt)
+            if not handle:
+                continue
+            h = ctypes.c_void_p(handle)
+            if kernel32.GlobalFlags(h) == _GMEM_INVALID_HANDLE:
+                continue
+            size = int(kernel32.GlobalSize(h))
+            if size <= 0:
+                continue
+            if total + size > max_bytes:
+                return False, None
+            ptr = kernel32.GlobalLock(h)
+            if not ptr:
+                continue
+            try:
+                raw = ctypes.string_at(ptr, size)
+            finally:
+                kernel32.GlobalUnlock(h)
+            items.append((fmt, raw))
+            total += size
+            if fmt == _CF_UNICODETEXT:
+                saved_unicode = True
+            elif fmt in (_CF_DIB, _CF_DIBV5):
+                saved_dib = True
+        if not items:
+            return False, None
+        return True, items
+    finally:
+        user32.CloseClipboard()
+
+
+def _restore_clipboard_snapshot(items):
+    if not _open_clipboard():
+        return False
+    try:
+        user32.EmptyClipboard()
+        for fmt, raw in items:
+            if not raw:
+                continue
+            h = kernel32.GlobalAlloc(0x0042, len(raw))
+            if not h:
+                continue
+            p = kernel32.GlobalLock(ctypes.c_void_p(h))
+            if not p:
+                kernel32.GlobalFree(ctypes.c_void_p(h))
+                continue
+            ctypes.memmove(p, raw, len(raw))
+            kernel32.GlobalUnlock(ctypes.c_void_p(h))
+            if not user32.SetClipboardData(fmt, ctypes.c_void_p(h)):
+                kernel32.GlobalFree(ctypes.c_void_p(h))
     finally:
         user32.CloseClipboard()
     return True
@@ -1192,17 +1338,13 @@ def _set_clipboard(text):
 
 def _clipboard_peek():
     """返回 (剪贴板文字或 None, 是否有任何数据)；打不开剪贴板时返回 (None, None)。"""
-    for _ in range(10):
-        if user32.OpenClipboard(None):
-            break
-        time.sleep(0.02)
-    else:
+    if not _open_clipboard():
         return None, None
     try:
         has_data = bool(user32.EnumClipboardFormats(0))
-        if not user32.IsClipboardFormatAvailable(13):
+        if not user32.IsClipboardFormatAvailable(_CF_UNICODETEXT):
             return None, has_data
-        handle = user32.GetClipboardData(13)
+        handle = user32.GetClipboardData(_CF_UNICODETEXT)
         if not handle:
             return None, has_data
         ptr = kernel32.GlobalLock(ctypes.c_void_p(handle))
@@ -1220,9 +1362,10 @@ def _get_clipboard_text():
     return _clipboard_peek()[0]
 
 
-def paste_text(text, restore_text=None):
+def paste_text(text, restore_text=None, restore_snapshot=None):
     if not _set_clipboard(text):
         return 0, 4
+    seq = user32.GetClipboardSequenceNumber()
     time.sleep(0.05)
     held = [n for n, vk in (("ctrl", 0x11), ("alt", 0x12), ("shift", 0x10))
             if _async_down(vk)]
@@ -1230,9 +1373,14 @@ def paste_text(text, restore_text=None):
         # Alt 残留会把 Ctrl+V 变成 AltGr+V，只输入一个 v
         log("paste modifiers down: " + ",".join(held))
     sent = _send([_vk_event(0x11), _vk_event(0x56), _vk_event(0x56, True), _vk_event(0x11, True)])
-    if restore_text is not None:
+    if restore_snapshot is not None or restore_text is not None:
         time.sleep(0.25)
-        _set_clipboard(restore_text)
+        # 仅在剪贴板未被用户或其它程序改写时恢复，避免覆盖新复制的内容
+        if user32.GetClipboardSequenceNumber() == seq:
+            if restore_snapshot is not None:
+                _restore_clipboard_snapshot(restore_snapshot)
+            else:
+                _set_clipboard(restore_text)
     return sent, 4
 
 
@@ -1276,12 +1424,12 @@ def inject_text(text, mode="auto", focus=None):
     if focus is None:
         focus = _current_focus()
     if mode == "auto" and _weixin_like(focus):
-        old, has_data = _clipboard_peek()
-        if old is not None or has_data is False:
-            # 微信 4.x 的 Qt 输入框逐字注入会丢字，整段粘贴更可靠
-            log(f"inject auto-paste class={_class_name(focus)}")
-            return paste_text(text, restore_text=old)
-        log(f"inject auto-type class={_class_name(focus)} clipboard=busy-or-non-text")
+        ok, snap = _clipboard_snapshot()
+        if ok:
+            # 微信 4.x 的 Qt 输入框逐字注入会丢字/串字，整段粘贴更可靠；全格式快照可保留截图与文件
+            log(f"inject auto-paste class={_class_name(focus)} formats={len(snap)}")
+            return paste_text(text, restore_snapshot=snap)
+        log(f"inject auto-type class={_class_name(focus)} clipboard=busy-or-unsupported")
         return type_text(text, QT_TYPE_DELAY)
     if _qt_like(focus):
         if mode == "auto":
