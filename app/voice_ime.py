@@ -1805,6 +1805,7 @@ WM_NCMBUTTONDOWN, WM_NCMBUTTONUP = 0x00A7, 0x00A8
 WM_NCXBUTTONDOWN, WM_NCXBUTTONUP = 0x00AB, 0x00AC
 VK_RMENU, VK_MENU, VK_ESCAPE = 0xA5, 0x12, 0x1B
 LLKHF_EXTENDED = 0x01
+LLKHF_LOWER_IL_INJECTED = 0x02
 LLKHF_INJECTED = 0x10
 LLMHF_INJECTED = 0x01
 LRESULT = ctypes.c_ssize_t
@@ -2197,13 +2198,18 @@ class Hotkey:
             is_down = wParam in (WM_KEYDOWN, WM_SYSKEYDOWN)
             is_up = wParam in (WM_KEYUP, WM_SYSKEYUP)
             if (is_down or is_up) and self._handle_input(
-                    tok, is_down, bool(kb.flags & LLKHF_INJECTED),
+                    tok, is_down,
+                    bool(kb.flags & (LLKHF_INJECTED | LLKHF_LOWER_IL_INJECTED)),
                     int(kb.dwExtraInfo or 0)):
                 return 1
         return user32.CallNextHookEx(self.hook, nCode, wParam, lParam)
 
     def _handle_input(self, tok, is_down, injected, extra=0):
         """键盘键和鼠标键共用的状态机，返回 True 表示吞掉该事件。"""
+        if injected:
+            # 忽略其他软件（如划词翻译/剪贴板工具）或本程序自身通过 SendInput
+            # 注入的模拟按键，避免误触热键、污染 self.down 或吞掉对方组合键
+            return False
         if self.app.capturing:
             return self._capture(tok, is_down)
         if is_down:
